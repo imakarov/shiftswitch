@@ -198,6 +198,28 @@ private enum Selection {
         return selected(in: app)
     }
 
+    /// Length of the selection in the focused editable field, 0 if none or unknown. With a word just typed, a
+    /// selection is inline autocomplete (browser address bar: "linke|din.com"): the first Backspace removes
+    /// it instead of a letter, so erasing the word needs one more. Terminals are skipped — a mouse selection
+    /// there isn't deleted by Backspace. Blocks: call off the main thread.
+    static func selectionLength() -> Int {
+        guard let front = NSWorkspace.shared.frontmostApplication,
+              !terminals.contains(front.bundleIdentifier ?? "") else { return 0 }
+        let app = AXUIElementCreateApplication(front.processIdentifier)
+        AXUIElementSetMessagingTimeout(app, 0.25)
+        if !manualAX.contains(front.processIdentifier) {
+            manualAX.insert(front.processIdentifier)
+            AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        }
+        guard let f = attr(app, kAXFocusedUIElementAttribute), CFGetTypeID(f) == AXUIElementGetTypeID() else { return 0 }
+        let el = f as! AXUIElement
+        let role = attr(el, kAXRoleAttribute) as? String ?? ""
+        guard editableRoles.contains(role) || attr(el, "AXEditableAncestor") != nil,
+              let r = attr(el, kAXSelectedTextRangeAttribute), CFGetTypeID(r) == AXValueGetTypeID() else { return 0 }
+        var range = CFRange()
+        return AXValueGetValue(r as! AXValue, .cfRange, &range) ? range.length : 0
+    }
+
     private static func selected(in app: AXUIElement) -> String? {
         guard let f = attr(app, kAXFocusedUIElementAttribute), CFGetTypeID(f) == AXUIElementGetTypeID() else { return nil }
         let el = f as! AXUIElement
@@ -338,6 +360,15 @@ private final class Engine {
             shiftCandidate = f.intersection(others).isEmpty
         } else if !f.contains(.maskShift) && shiftDown {
             shiftDown = false
+            // Secure Input hides every keyDown from the tap while modifiers keep arriving. Shift+letter then
+            // looks exactly like a deliberate tap, and the word buffer could never have been filled: converting
+            // would erase nothing and flip the layout under the user. Sit it out until the holder releases it.
+            if SecureInput.isOn {
+                log("tap ignored: Secure Input held by \(SecureInput.owner() ?? "?")")
+                reset()
+                shiftCandidate = false
+                return
+            }
             if shiftCandidate && enabled && now - shiftDownAt < tapThreshold {
                 convert()                   // synchronously: from here on, typed keys are held back
             }
@@ -434,15 +465,22 @@ private final class Engine {
         TISSelectInputSource(target)
         waitForLayout(targetID, tries: 20) {
             let t1 = ProcessInfo.processInfo.systemUptime
-            self.postQueue.async {
-                let src = CGEventSource(stateID: .privateState)
-                for _ in 0..<erase { Self.post(src, kBackspace, [], nil) }
-                for (key, flags, str) in typed { Self.post(src, key, flags, str) }
-                let t2 = ProcessInfo.processInfo.systemUptime
-                DispatchQueue.main.async {
-                    log(String(format: "convert: %d keys, erase %d, layout wait %.0f ms, retype %.0f ms, held %d",
-                               strokes.count, erase, (t1 - t0) * 1000, (t2 - t1) * 1000, self.held.count))
-                    self.replayHeld()
+            // Ask the field for an inline-autocomplete selection right before erasing (the browser may add one at
+            // any moment after a keystroke): it costs one extra Backspace.
+            self.selectionQueue.async {
+                let autocomplete = Selection.selectionLength()
+                let total = erase + (autocomplete > 0 ? 1 : 0)
+                self.postQueue.async {
+                    let t2 = ProcessInfo.processInfo.systemUptime
+                    let src = CGEventSource(stateID: .privateState)
+                    for _ in 0..<total { Self.post(src, kBackspace, [], nil) }
+                    for (key, flags, str) in typed { Self.post(src, key, flags, str) }
+                    let t3 = ProcessInfo.processInfo.systemUptime
+                    DispatchQueue.main.async {
+                        log(String(format: "convert: %d keys, erase %d, autocomplete %d (probe %.0f ms), layout wait %.0f ms, retype %.0f ms, held %d",
+                                   strokes.count, total, autocomplete, (t2 - t1) * 1000, (t1 - t0) * 1000, (t3 - t2) * 1000, self.held.count))
+                        self.replayHeld()
+                    }
                 }
             }
         }
@@ -637,6 +675,9 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         case .disabled: "shiftkey.disabled"
         case .active: "shiftkey"
         }
+        // Keys typed while Secure Input was held never reached the tap, so the buffer no longer matches the
+        // screen. Drop it the moment the holder lets go, before the next tap retypes a word that moved on.
+        if shownSymbol == "lock.fill" && symbol != "lock.fill" { engine.reset() }
         guard symbol != shownSymbol else { return }
         shownSymbol = symbol
         item.button?.image = symbol.hasPrefix("shiftkey")

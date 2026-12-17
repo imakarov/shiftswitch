@@ -96,6 +96,7 @@ failure modes collected from their changelogs, support forums and the issue trac
 | Electron apps (Slack, VS Code, Telegram Desktop) drop fast synthetic keystrokes | events are spaced by 1.5 ms |
 | With 3+ layouts the "next" layout is the wrong one | toggles to the previously used layout |
 | Keys typed right after the tap land in the middle of the word being retyped (first letters stay unconverted) | keys typed during a conversion are held back and replayed in order right after it |
+| In a browser address bar the first letter stays unconverted (`дштлув` → `дlinked`): the first Backspace only removes the inline-autocomplete suggestion | checks the field for an autocomplete selection right before erasing and sends one extra Backspace for it |
 | Event tap silently stops after a system timeout | re-enabled automatically |
 | Popup about Secure Input steals focus while you type a password | status is shown by the menu bar icon only |
 | Heavy, bundled extras, telemetry | ~300 KB universal binary, ~11 MB RAM, 0% CPU at idle |
